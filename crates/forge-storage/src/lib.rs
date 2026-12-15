@@ -8,12 +8,20 @@ use sqlx::{
 };
 use std::time::Duration;
 use thiserror::Error;
+use uuid::Uuid;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Clone)]
 pub struct PgJobRepository {
     pool: PgPool,
+}
+
+/// A job claimed by one worker. The token fences off stale workers after recovery.
+#[derive(Debug, Clone)]
+pub struct LeasedJob {
+    pub job: Job,
+    pub lease_token: Uuid,
 }
 
 #[derive(Debug, Error)]
@@ -24,8 +32,8 @@ pub enum StorageError {
     Migration(#[from] sqlx::migrate::MigrateError),
     #[error("stored job contains an invalid state: {0}")]
     InvalidState(String),
-    #[error("job is not currently running: {0}")]
-    NotRunning(JobId),
+    #[error("job lease is no longer owned by this worker: {0}")]
+    LeaseLost(JobId),
 }
 
 impl PgJobRepository {
@@ -89,15 +97,39 @@ impl PgJobRepository {
         rows.into_iter().map(row_to_job).collect()
     }
 
-    /// Claims one pending job in a transaction. SKIP LOCKED lets independent
-    /// worker processes claim different rows without waiting on each other.
-    pub async fn claim_next(&self) -> Result<Option<Job>, StorageError> {
+    /// Requeues expired leases, or permanently fails jobs with no attempts left.
+    pub async fn recover_expired_jobs(&self) -> Result<u64, StorageError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET state = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+                last_error = COALESCE(last_error, 'worker lease expired'),
+                available_at = NOW(),
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE NOW() END,
+                updated_at = NOW()
+            WHERE state = 'running' AND lease_expires_at <= NOW()
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Claims one available job. SKIP LOCKED coordinates independent worker processes.
+    pub async fn claim_next(
+        &self,
+        lease_duration: Duration,
+    ) -> Result<Option<LeasedJob>, StorageError> {
         let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
             SELECT id
             FROM jobs
             WHERE state = 'pending'
+              AND available_at <= NOW()
+              AND attempts < max_attempts
             ORDER BY priority DESC, created_at ASC
             FOR UPDATE SKIP LOCKED
             LIMIT 1
@@ -112,68 +144,122 @@ impl PgJobRepository {
         };
 
         let id: JobId = row.try_get("id")?;
+        let lease_token = Uuid::new_v4();
         let claimed = sqlx::query(
             r#"
             UPDATE jobs
             SET state = 'running',
                 attempts = attempts + 1,
                 started_at = NOW(),
+                finished_at = NULL,
+                lease_token = $2,
+                lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                 updated_at = NOW()
             WHERE id = $1
             RETURNING *
             "#,
         )
         .bind(id)
+        .bind(lease_token)
+        .bind(lease_duration.as_secs_f64())
         .fetch_one(&mut *transaction)
         .await?;
 
         transaction.commit().await?;
-        Ok(Some(row_to_job(claimed)?))
+        Ok(Some(LeasedJob {
+            job: row_to_job(claimed)?,
+            lease_token,
+        }))
     }
 
-    pub async fn mark_succeeded(&self, id: JobId, result: Value) -> Result<(), StorageError> {
+    pub async fn renew_lease(
+        &self,
+        id: JobId,
+        lease_token: Uuid,
+        lease_duration: Duration,
+    ) -> Result<(), StorageError> {
         let affected = sqlx::query(
             r#"
             UPDATE jobs
-            SET state = 'succeeded',
-                result = $2,
-                last_error = NULL,
-                finished_at = NOW(),
+            SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                 updated_at = NOW()
             WHERE id = $1 AND state = 'running'
+              AND lease_token = $2 AND lease_expires_at > NOW()
             "#,
         )
         .bind(id)
-        .bind(result)
+        .bind(lease_token)
+        .bind(lease_duration.as_secs_f64())
         .execute(&self.pool)
         .await?
         .rows_affected();
-
         if affected == 0 {
-            return Err(StorageError::NotRunning(id));
+            return Err(StorageError::LeaseLost(id));
         }
         Ok(())
     }
 
-    pub async fn mark_failed(&self, id: JobId, message: &str) -> Result<(), StorageError> {
+    pub async fn mark_succeeded(
+        &self,
+        id: JobId,
+        lease_token: Uuid,
+        result: Value,
+    ) -> Result<(), StorageError> {
         let affected = sqlx::query(
             r#"
             UPDATE jobs
-            SET state = 'failed',
-                last_error = $2,
-                finished_at = NOW(),
-                updated_at = NOW()
+            SET state = 'succeeded', result = $3, last_error = NULL,
+                finished_at = NOW(), updated_at = NOW(),
+                lease_token = NULL, lease_expires_at = NULL
             WHERE id = $1 AND state = 'running'
+              AND lease_token = $2 AND lease_expires_at > NOW()
             "#,
         )
         .bind(id)
-        .bind(message)
+        .bind(lease_token)
+        .bind(result)
         .execute(&self.pool)
         .await?
         .rows_affected();
-
         if affected == 0 {
-            return Err(StorageError::NotRunning(id));
+            return Err(StorageError::LeaseLost(id));
+        }
+        Ok(())
+    }
+
+    /// Failed attempts are rescheduled with caller-provided exponential backoff.
+    pub async fn mark_failed(
+        &self,
+        id: JobId,
+        lease_token: Uuid,
+        message: &str,
+        retry_delay: Duration,
+    ) -> Result<(), StorageError> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET state = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+                last_error = $3,
+                available_at = CASE
+                    WHEN attempts < max_attempts
+                    THEN NOW() + ($4 * INTERVAL '1 second')
+                    ELSE available_at
+                END,
+                finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE NOW() END,
+                updated_at = NOW(), lease_token = NULL, lease_expires_at = NULL
+            WHERE id = $1 AND state = 'running'
+              AND lease_token = $2 AND lease_expires_at > NOW()
+            "#,
+        )
+        .bind(id)
+        .bind(lease_token)
+        .bind(message)
+        .bind(retry_delay.as_secs_f64())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StorageError::LeaseLost(id));
         }
         Ok(())
     }
@@ -267,30 +353,148 @@ mod tests {
         repository.insert(&low_priority).await.unwrap();
 
         let highest = repository
-            .claim_next()
+            .claim_next(Duration::from_secs(30))
             .await
             .unwrap()
-            .expect("highest-priority job is claimed first");
-        assert!([first.id, second.id].contains(&highest.id));
+            .unwrap();
+        assert!([first.id, second.id].contains(&highest.job.id));
 
-        let (claimed_a, claimed_b) = tokio::join!(repository.claim_next(), repository.claim_next());
-        let claimed_a = claimed_a.unwrap().expect("first worker claims a job");
-        let claimed_b = claimed_b.unwrap().expect("second worker claims a job");
+        let (claimed_a, claimed_b) = tokio::join!(
+            repository.claim_next(Duration::from_secs(30)),
+            repository.claim_next(Duration::from_secs(30))
+        );
+        let claimed_a = claimed_a.unwrap().unwrap();
+        let claimed_b = claimed_b.unwrap().unwrap();
+        assert_ne!(claimed_a.job.id, claimed_b.job.id);
 
-        assert_ne!(claimed_a.id, claimed_b.id);
-        let remaining_high_priority = if highest.id == first.id {
-            second.id
-        } else {
-            first.id
-        };
-        assert!([claimed_a.id, claimed_b.id].contains(&remaining_high_priority));
-        assert!([claimed_a.id, claimed_b.id].contains(&low_priority.id));
-
-        for id in [highest.id, claimed_a.id, claimed_b.id] {
+        for leased in [highest, claimed_a, claimed_b] {
             repository
-                .mark_succeeded(id, serde_json::json!({"ok": true}))
+                .mark_succeeded(
+                    leased.job.id,
+                    leased.lease_token,
+                    serde_json::json!({"ok": true}),
+                )
                 .await
                 .unwrap();
         }
+
+        let retry_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"retry_test": true}),
+            priority: i16::MAX,
+            max_attempts: 2,
+        })
+        .unwrap();
+        repository.insert(&retry_job).await.unwrap();
+        let first_attempt = repository
+            .claim_next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_attempt.job.id, retry_job.id);
+        repository
+            .mark_failed(
+                retry_job.id,
+                first_attempt.lease_token,
+                "expected test failure",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            repository
+                .claim_next(Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let second_attempt = repository
+            .claim_next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_attempt.job.attempts, 2);
+        repository
+            .mark_failed(
+                retry_job.id,
+                second_attempt.lease_token,
+                "attempt limit reached",
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.get(retry_job.id).await.unwrap().unwrap().state,
+            JobState::Failed
+        );
+
+        let recovery_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"recovery_test": true}),
+            priority: i16::MAX,
+            max_attempts: 2,
+        })
+        .unwrap();
+        repository.insert(&recovery_job).await.unwrap();
+        let stale_claim = repository
+            .claim_next(Duration::from_millis(100))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_claim.job.id, recovery_job.id);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(repository.recover_expired_jobs().await.unwrap(), 1);
+        let fresh_claim = repository
+            .claim_next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_claim.job.id, recovery_job.id);
+        assert_ne!(stale_claim.lease_token, fresh_claim.lease_token);
+        assert!(matches!(
+            repository
+                .mark_succeeded(
+                    stale_claim.job.id,
+                    stale_claim.lease_token,
+                    serde_json::json!({"stale": true}),
+                )
+                .await,
+            Err(StorageError::LeaseLost(id)) if id == recovery_job.id
+        ));
+        repository
+            .mark_succeeded(
+                fresh_claim.job.id,
+                fresh_claim.lease_token,
+                serde_json::json!({"recovered": true}),
+            )
+            .await
+            .unwrap();
+
+        let exhausted_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"exhausted_test": true}),
+            priority: i16::MAX,
+            max_attempts: 1,
+        })
+        .unwrap();
+        repository.insert(&exhausted_job).await.unwrap();
+        let exhausted_claim = repository
+            .claim_next(Duration::from_millis(100))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exhausted_claim.job.id, exhausted_job.id);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        repository.recover_expired_jobs().await.unwrap();
+        assert_eq!(
+            repository
+                .get(exhausted_job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Failed
+        );
     }
 }

@@ -1,11 +1,20 @@
-//! PostgreSQL-backed job claiming and concurrent execution.
+//! PostgreSQL-backed job claiming, lease renewal, retries, and graceful shutdown.
 
 use async_trait::async_trait;
-use forge_storage::PgJobRepository;
+use forge_storage::{LeasedJob, PgJobRepository};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{MissedTickBehavior, interval, sleep},
+};
 use tracing::{error, info, warn};
+
+const LEASE_DURATION: Duration = Duration::from_secs(30);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: u64 = 300;
 
 #[async_trait]
 pub trait JobHandler: Send + Sync + 'static {
@@ -65,19 +74,21 @@ impl JobHandler for DelayHandler {
     }
 }
 
-/// Starts independent polling loops. Multiple processes can call this function
-/// against the same database; row-level locks coordinate their claims.
+/// Starts worker loops. On shutdown, workers stop claiming new jobs and finish
+/// their current handler before exiting.
 pub async fn run_workers(
     repository: PgJobRepository,
     worker_count: usize,
     handlers: HandlerRegistry,
+    shutdown: watch::Receiver<bool>,
 ) {
     let mut workers = JoinSet::new();
     for worker_id in 0..worker_count.max(1) {
         let repository = repository.clone();
         let handlers = handlers.clone();
+        let shutdown = shutdown.clone();
         workers.spawn(async move {
-            worker_loop(worker_id, repository, handlers).await;
+            worker_loop(worker_id, repository, handlers, shutdown).await;
         });
     }
 
@@ -88,39 +99,110 @@ pub async fn run_workers(
     }
 }
 
-async fn worker_loop(worker_id: usize, repository: PgJobRepository, handlers: HandlerRegistry) {
+async fn worker_loop(
+    worker_id: usize,
+    repository: PgJobRepository,
+    handlers: HandlerRegistry,
+    mut shutdown: watch::Receiver<bool>,
+) {
     info!(worker_id, "database polling worker started");
-    loop {
-        let job = match repository.claim_next().await {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                sleep(Duration::from_millis(250)).await;
-                continue;
-            }
-            Err(error) => {
-                error!(worker_id, %error, "failed to claim job");
-                sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
+    let mut recovery = interval(RECOVERY_INTERVAL);
+    recovery.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        info!(worker_id, job_id = %job.id, job_type = %job.job_type, attempt = job.attempts, "claimed job");
-        match handlers.execute(&job.job_type, job.payload).await {
-            Ok(result) => {
-                if let Err(error) = repository.mark_succeeded(job.id, result).await {
-                    error!(worker_id, job_id = %job.id, %error, "failed to persist job result");
-                } else {
-                    info!(worker_id, job_id = %job.id, "job completed");
+    loop {
+        if *shutdown.borrow() {
+            info!(worker_id, "worker stopped accepting new jobs");
+            break;
+        }
+
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    info!(worker_id, "worker shutdown requested");
+                    break;
                 }
             }
-            Err(message) => {
-                warn!(worker_id, job_id = %job.id, error = %message, "job execution failed");
-                if let Err(error) = repository.mark_failed(job.id, &message).await {
-                    error!(worker_id, job_id = %job.id, %error, "failed to persist job failure");
+            _ = recovery.tick() => {
+                if let Err(error) = repository.recover_expired_jobs().await {
+                    error!(worker_id, %error, "failed to recover expired job leases");
+                }
+            }
+            _ = sleep(Duration::from_millis(250)) => {
+                match repository.claim_next(LEASE_DURATION).await {
+                    Ok(Some(leased)) => {
+                        let job = &leased.job;
+                        info!(worker_id, job_id = %job.id, job_type = %job.job_type, attempt = job.attempts, "claimed job");
+                        execute_leased_job(worker_id, leased, &repository, &handlers).await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        error!(worker_id, %error, "failed to claim job");
+                        sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
         }
     }
+}
+
+async fn execute_leased_job(
+    worker_id: usize,
+    leased: LeasedJob,
+    repository: &PgJobRepository,
+    handlers: &HandlerRegistry,
+) {
+    let job_id = leased.job.id;
+    let lease_token = leased.lease_token;
+    let attempt = leased.job.attempts;
+    let job_type = leased.job.job_type.clone();
+    let payload = leased.job.payload;
+    let handler = handlers.execute(&job_type, payload);
+    tokio::pin!(handler);
+
+    let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+
+    let outcome = loop {
+        tokio::select! {
+            result = &mut handler => break Some(result),
+            _ = heartbeat.tick() => {
+                if let Err(error) = repository.renew_lease(job_id, lease_token, LEASE_DURATION).await {
+                    warn!(worker_id, job_id = %job_id, %error, "lease lost; abandoning handler result");
+                    break None;
+                }
+            }
+        }
+    };
+
+    let Some(outcome) = outcome else {
+        return;
+    };
+
+    match outcome {
+        Ok(result) => {
+            if let Err(error) = repository.mark_succeeded(job_id, lease_token, result).await {
+                warn!(worker_id, job_id = %job_id, %error, "could not persist completion");
+            } else {
+                info!(worker_id, job_id = %job_id, "job completed");
+            }
+        }
+        Err(message) => {
+            let retry_delay = retry_delay(attempt);
+            warn!(worker_id, job_id = %job_id, error = %message, retry_seconds = retry_delay.as_secs(), "job execution failed");
+            if let Err(error) = repository
+                .mark_failed(job_id, lease_token, &message, retry_delay)
+                .await
+            {
+                warn!(worker_id, job_id = %job_id, %error, "could not persist job failure");
+            }
+        }
+    }
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(9);
+    Duration::from_secs(2_u64.saturating_pow(exponent).min(MAX_RETRY_DELAY))
 }
 
 #[cfg(test)]
@@ -145,5 +227,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("no handler registered"));
+    }
+
+    #[test]
+    fn retry_delay_grows_exponentially_and_is_capped() {
+        assert_eq!(retry_delay(1), Duration::from_secs(1));
+        assert_eq!(retry_delay(2), Duration::from_secs(2));
+        assert_eq!(retry_delay(3), Duration::from_secs(4));
+        assert_eq!(retry_delay(20), Duration::from_secs(MAX_RETRY_DELAY));
     }
 }
