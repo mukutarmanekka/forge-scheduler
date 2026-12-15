@@ -59,6 +59,8 @@ fn create_app(repository: PgJobRepository) -> Router {
         .route("/ready", get(ready))
         .route("/jobs", post(submit_job).get(list_jobs))
         .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/metrics", get(metrics))
         .with_state(state)
 }
 
@@ -108,6 +110,33 @@ async fn list_jobs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Job>>,
     state
         .repository
         .list()
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
+async fn cancel_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<JobId>,
+) -> Result<Json<Job>, ApiError> {
+    state
+        .repository
+        .cancel(id)
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("job '{id}' was not found"),
+        })
+}
+
+async fn metrics(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<forge_storage::JobMetrics>, ApiError> {
+    state
+        .repository
+        .metrics()
         .await
         .map(Json)
         .map_err(internal_error)
