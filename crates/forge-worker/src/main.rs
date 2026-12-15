@@ -8,6 +8,6 @@ async fn main() {
         )
         .init();
 
-    tracing::info!("Forge Scheduler worker starting");
-    tracing::info!("Worker execution loop will be introduced in the next milestone");
+    tracing::info!("Forge Scheduler worker crate provides the in-process worker pool");
+    tracing::info!("Workers are started by forge-api for the in-memory queue milestone");
 }

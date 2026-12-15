@@ -34,6 +34,8 @@ pub struct Job {
     pub state: JobState,
     pub attempts: u32,
     pub max_attempts: u32,
+    pub result: Option<serde_json::Value>,
+    pub last_error: Option<String>,
 }
 
 impl Job {
@@ -53,6 +55,8 @@ impl Job {
             state: JobState::Pending,
             attempts: 0,
             max_attempts: input.max_attempts,
+            result: None,
+            last_error: None,
         })
     }
 }
@@ -71,8 +75,8 @@ mod tests {
 
     fn sample() -> NewJob {
         NewJob {
-            job_type: "email.send".to_owned(),
-            payload: serde_json::json!({"to": "dev@example.com"}),
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"message": "hello"}),
             priority: 5,
             max_attempts: 3,
         }
@@ -84,6 +88,7 @@ mod tests {
         assert_eq!(job.state, JobState::Pending);
         assert_eq!(job.attempts, 0);
         assert_eq!(job.max_attempts, 3);
+        assert!(job.result.is_none());
     }
 
     #[test]
