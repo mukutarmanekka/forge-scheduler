@@ -41,3 +41,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Validate load-test utility
+        run: python -m py_compile scripts/load_test.py
+      - name: Validate Docker Compose configurations
+        env:
+          FORGE_DB_PASSWORD: forge_ci_password
+          GRAFANA_ADMIN_PASSWORD: forge_ci_grafana_password
+          FORGE_API_IMAGE: forge-api:ci
+          FORGE_WORKER_IMAGE: forge-worker:ci
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring config --quiet
+          docker compose -f docker-compose.prod.yml config --quiet
