@@ -10,6 +10,10 @@ A Rust-based distributed job scheduler demonstrating asynchronous job execution,
 - Run multiple worker processes against the same database.
 - Execute registered async handlers concurrently.
 - Schedule higher-priority pending jobs before lower-priority jobs.
+- Protect running jobs with renewable leases and unique fencing tokens.
+- Recover jobs abandoned by crashed workers after lease expiry.
+- Retry failed jobs with exponential backoff and enforce `max_attempts`.
+- Shut down workers gracefully: stop claiming new jobs and finish in-flight handlers.
 - Built-in `echo` and `delay` handlers; custom handlers can be registered in the worker service.
 
 ## Architecture
@@ -84,6 +88,8 @@ cargo test --workspace
 
 On Windows, the MSVC Rust target requires Visual Studio Build Tools with the Desktop development with C++ workload. Docker Compose is the recommended end-to-end environment.
 
-## Current reliability boundary
+## Reliability semantics
 
-Job data survives API and worker restarts. A worker crash after claiming a job can leave it in `running`; lease expiry, recovery, bounded retries, and graceful shutdown are the next reliability milestone.
+Workers claim jobs with a 30-second lease and renew it every 10 seconds. Each claim receives a unique lease token; completion, failure, and heartbeat updates must present the current token, preventing a worker with stale ownership from overwriting a recovered job. Expired leases are periodically recovered. Failed attempts are rescheduled with exponential backoff (1, 2, 4 seconds, increasing to a 300-second cap) until `max_attempts` is reached.
+
+Worker shutdown stops new claims and allows current handlers to finish. If a process is forcibly terminated, its lease eventually expires and the job can be retried. This provides at-least-once execution after recovery, not exactly-once side effects: handlers that call external services should use idempotency keys or otherwise be safe to repeat.
