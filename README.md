@@ -133,6 +133,19 @@ cargo test --workspace
 
 On Windows, the MSVC Rust target requires Visual Studio Build Tools with the Desktop development with C++ workload. Docker Compose is the recommended end-to-end environment.
 
+## Monitoring stack
+
+Start the optional local Prometheus and Grafana stack with `docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring up --build -d`. Set `GRAFANA_ADMIN_PASSWORD` in `.env` first. Prometheus is available at `http://localhost:9090` and Grafana at `http://localhost:3000`; the Forge Scheduler dashboard is provisioned automatically.
+
+## Deployment and interview guide
+
+- Production-oriented Compose configuration: `docker-compose.prod.yml` (uses prebuilt images, keeps PostgreSQL private, binds the API to loopback, and enables container readiness checks).
+- Operational procedures and troubleshooting: `docs/operations-runbook.md`.
+- Architecture trade-offs, failure scenarios, and interview walkthrough: `docs/interview-guide.md`.
+- Repeatable API smoke/load test: `python scripts/load_test.py --jobs 20 --concurrency 4`.
+
+The production-oriented configuration is a deployment baseline, not a complete internet-facing security solution: the API has no built-in authentication or TLS. Put it behind an authenticated HTTPS gateway before exposing it to untrusted networks.
+
 ## Reliability semantics
 
 Workers claim jobs with a 30-second lease and renew it every 2 seconds. Each claim receives a unique lease token; completion, failure, and heartbeat updates must present the current token, preventing a worker with stale ownership from overwriting a recovered job. Expired leases are periodically recovered. Failed attempts are rescheduled with exponential backoff (1, 2, 4 seconds, increasing to a 300-second cap) until `max_attempts` is reached.

@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: Forge Scheduler
+    orgId: 1
+    folder: Forge Scheduler
+    type: file
+    disableDeletion: true
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

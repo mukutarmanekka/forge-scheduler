@@ -5,7 +5,7 @@ COPY crates ./crates
 RUN cargo build --release -p forge-api -p forge-worker
 
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /app/target/release/forge-api /usr/local/bin/forge-api
 COPY --from=builder /app/target/release/forge-worker /usr/local/bin/forge-worker
