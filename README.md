@@ -14,6 +14,9 @@ A Rust-based distributed job scheduler demonstrating asynchronous job execution,
 - Recover jobs abandoned by crashed workers after lease expiry.
 - Retry failed jobs with exponential backoff and enforce `max_attempts`.
 - Shut down workers gracefully: stop claiming new jobs and finish in-flight handlers.
+- Schedule jobs for a future UTC time using the optional `run_at` field.
+- Cancel pending jobs immediately or request cooperative cancellation of running jobs.
+- Inspect queue depth, job-state counts, oldest pending age, and average execution duration through `GET /metrics`.
 - Built-in `echo` and `delay` handlers; custom handlers can be registered in the worker service.
 
 ## Architecture
@@ -61,6 +64,38 @@ List recent jobs:
 ```powershell
 Invoke-RestMethod -Uri http://localhost:8080/jobs
 ```
+
+### Schedule a job
+
+Set `run_at` to an ISO-8601 UTC timestamp. The job remains pending and cannot be claimed until that time.
+
+```powershell
+$body = @{
+  job_type = "echo"
+  payload = @{ message = "run later" }
+  priority = 5
+  max_attempts = 3
+  run_at = (Get-Date).ToUniversalTime().AddMinutes(10).ToString("o")
+} | ConvertTo-Json -Depth 5
+
+$job = Invoke-RestMethod -Method Post -Uri http://localhost:8080/jobs -ContentType "application/json" -Body $body
+```
+
+### Cancel a job
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/jobs/$($job.id)/cancel"
+```
+
+Pending jobs are cancelled immediately. Running jobs receive a durable cancellation request; the worker observes it during its heartbeat and drops the handler future. If the worker crashes before acknowledging the request, lease recovery still finalizes the job as cancelled rather than retrying it. Cancellation is cooperative and cannot undo external side effects that already occurred.
+
+### Inspect scheduler metrics
+
+```powershell
+Invoke-RestMethod -Uri http://localhost:8080/metrics
+```
+
+The metrics endpoint reports pending, running, succeeded, failed, and cancelled counts, the age of the oldest eligible pending job, and average execution duration.
 
 ### Scale workers
 

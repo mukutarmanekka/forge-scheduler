@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -22,6 +23,8 @@ pub struct NewJob {
     pub payload: serde_json::Value,
     pub priority: i16,
     pub max_attempts: u32,
+    /// Optional UTC time when the job becomes eligible for execution.
+    pub run_at: Option<DateTime<Utc>>,
 }
 
 /// Persisted job representation.
@@ -36,6 +39,8 @@ pub struct Job {
     pub max_attempts: u32,
     pub result: Option<serde_json::Value>,
     pub last_error: Option<String>,
+    pub scheduled_at: Option<DateTime<Utc>>,
+    pub cancel_requested: bool,
 }
 
 impl Job {
@@ -60,6 +65,8 @@ impl Job {
             max_attempts: input.max_attempts,
             result: None,
             last_error: None,
+            scheduled_at: input.run_at,
+            cancel_requested: false,
         })
     }
 }
@@ -84,6 +91,7 @@ mod tests {
             payload: serde_json::json!({"message": "hello"}),
             priority: 5,
             max_attempts: 3,
+            run_at: None,
         }
     }
 

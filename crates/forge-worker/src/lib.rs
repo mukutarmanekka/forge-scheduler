@@ -12,7 +12,7 @@ use tokio::{
 use tracing::{error, info, warn};
 
 const LEASE_DURATION: Duration = Duration::from_secs(30);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: u64 = 300;
 
@@ -167,9 +167,20 @@ async fn execute_leased_job(
         tokio::select! {
             result = &mut handler => break Some(result),
             _ = heartbeat.tick() => {
-                if let Err(error) = repository.renew_lease(job_id, lease_token, LEASE_DURATION).await {
-                    warn!(worker_id, job_id = %job_id, %error, "lease lost; abandoning handler result");
-                    break None;
+                match repository.renew_lease(job_id, lease_token, LEASE_DURATION).await {
+                    Ok(true) => {
+                        if let Err(error) = repository.mark_cancelled(job_id, lease_token).await {
+                            warn!(worker_id, job_id = %job_id, %error, "could not finalize cancellation");
+                        } else {
+                            info!(worker_id, job_id = %job_id, "job cancellation acknowledged");
+                        }
+                        break None;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(worker_id, job_id = %job_id, %error, "lease lost; abandoning handler result");
+                        break None;
+                    }
                 }
             }
         }
@@ -182,7 +193,11 @@ async fn execute_leased_job(
     match outcome {
         Ok(result) => {
             if let Err(error) = repository.mark_succeeded(job_id, lease_token, result).await {
-                warn!(worker_id, job_id = %job_id, %error, "could not persist completion");
+                if let Err(cancel_error) = repository.mark_cancelled(job_id, lease_token).await {
+                    warn!(worker_id, job_id = %job_id, %error, %cancel_error, "could not persist completion");
+                } else {
+                    info!(worker_id, job_id = %job_id, "job cancellation acknowledged");
+                }
             } else {
                 info!(worker_id, job_id = %job_id, "job completed");
             }

@@ -1,6 +1,7 @@
 //! PostgreSQL persistence for Forge Scheduler.
 
 use forge_core::{Job, JobId, JobState};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{
     PgPool, Row,
@@ -22,6 +23,18 @@ pub struct PgJobRepository {
 pub struct LeasedJob {
     pub job: Job,
     pub lease_token: Uuid,
+}
+
+/// Point-in-time queue and execution statistics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobMetrics {
+    pub pending: i64,
+    pub running: i64,
+    pub succeeded: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub oldest_pending_seconds: Option<f64>,
+    pub average_execution_seconds: Option<f64>,
 }
 
 #[derive(Debug, Error)]
@@ -63,9 +76,9 @@ impl PgJobRepository {
             r#"
             INSERT INTO jobs (
                 id, job_type, payload, priority, state, attempts,
-                max_attempts, result, last_error
+                max_attempts, result, last_error, scheduled_at, available_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($10, NOW()))
             "#,
         )
         .bind(job.id)
@@ -77,6 +90,7 @@ impl PgJobRepository {
         .bind(job.max_attempts as i32)
         .bind(&job.result)
         .bind(&job.last_error)
+        .bind(job.scheduled_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -102,12 +116,24 @@ impl PgJobRepository {
         let result = sqlx::query(
             r#"
             UPDATE jobs
-            SET state = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
-                last_error = COALESCE(last_error, 'worker lease expired'),
+            SET state = CASE
+                    WHEN cancel_requested THEN 'cancelled'
+                    WHEN attempts < max_attempts THEN 'pending'
+                    ELSE 'failed'
+                END,
+                last_error = CASE
+                    WHEN cancel_requested THEN COALESCE(last_error, 'job cancelled')
+                    ELSE COALESCE(last_error, 'worker lease expired')
+                END,
                 available_at = NOW(),
                 lease_token = NULL,
                 lease_expires_at = NULL,
-                finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE NOW() END,
+                finished_at = CASE
+                    WHEN cancel_requested THEN NOW()
+                    WHEN attempts < max_attempts THEN NULL
+                    ELSE NOW()
+                END,
+                cancel_requested = FALSE,
                 updated_at = NOW()
             WHERE state = 'running' AND lease_expires_at <= NOW()
             "#,
@@ -177,26 +203,25 @@ impl PgJobRepository {
         id: JobId,
         lease_token: Uuid,
         lease_duration: Duration,
-    ) -> Result<(), StorageError> {
-        let affected = sqlx::query(
+    ) -> Result<bool, StorageError> {
+        let row = sqlx::query(
             r#"
             UPDATE jobs
             SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
                 updated_at = NOW()
             WHERE id = $1 AND state = 'running'
               AND lease_token = $2 AND lease_expires_at > NOW()
+            RETURNING cancel_requested
             "#,
         )
         .bind(id)
         .bind(lease_token)
         .bind(lease_duration.as_secs_f64())
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        if affected == 0 {
-            return Err(StorageError::LeaseLost(id));
-        }
-        Ok(())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| row.try_get("cancel_requested"))
+            .transpose()?
+            .ok_or(StorageError::LeaseLost(id))
     }
 
     pub async fn mark_succeeded(
@@ -213,6 +238,7 @@ impl PgJobRepository {
                 lease_token = NULL, lease_expires_at = NULL
             WHERE id = $1 AND state = 'running'
               AND lease_token = $2 AND lease_expires_at > NOW()
+              AND cancel_requested = FALSE
             "#,
         )
         .bind(id)
@@ -238,14 +264,23 @@ impl PgJobRepository {
         let affected = sqlx::query(
             r#"
             UPDATE jobs
-            SET state = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+            SET state = CASE
+                    WHEN cancel_requested THEN 'cancelled'
+                    WHEN attempts < max_attempts THEN 'pending'
+                    ELSE 'failed'
+                END,
                 last_error = $3,
                 available_at = CASE
                     WHEN attempts < max_attempts
                     THEN NOW() + ($4 * INTERVAL '1 second')
                     ELSE available_at
                 END,
-                finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE NOW() END,
+                finished_at = CASE
+                    WHEN cancel_requested THEN NOW()
+                    WHEN attempts < max_attempts THEN NULL
+                    ELSE NOW()
+                END,
+                cancel_requested = FALSE,
                 updated_at = NOW(), lease_token = NULL, lease_expires_at = NULL
             WHERE id = $1 AND state = 'running'
               AND lease_token = $2 AND lease_expires_at > NOW()
@@ -262,6 +297,84 @@ impl PgJobRepository {
             return Err(StorageError::LeaseLost(id));
         }
         Ok(())
+    }
+
+    /// Cancel a pending job immediately or request cooperative cancellation of a running job.
+    pub async fn cancel(&self, id: JobId) -> Result<Option<Job>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET state = CASE WHEN state = 'pending' THEN 'cancelled' ELSE state END,
+                cancel_requested = CASE WHEN state = 'running' THEN TRUE ELSE cancel_requested END,
+                finished_at = CASE WHEN state = 'pending' THEN NOW() ELSE finished_at END,
+                updated_at = NOW()
+            WHERE id = $1 AND state IN ('pending', 'running')
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(row_to_job(row)?)),
+            None => self.get(id).await,
+        }
+    }
+
+    /// Finalizes a running job after its handler observes a cancellation request.
+    pub async fn mark_cancelled(&self, id: JobId, lease_token: Uuid) -> Result<(), StorageError> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE jobs
+            SET state = 'cancelled', cancel_requested = FALSE,
+                finished_at = NOW(), updated_at = NOW(),
+                lease_token = NULL, lease_expires_at = NULL
+            WHERE id = $1 AND state = 'running'
+              AND lease_token = $2 AND lease_expires_at > NOW()
+              AND cancel_requested = TRUE
+            "#,
+        )
+        .bind(id)
+        .bind(lease_token)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StorageError::LeaseLost(id));
+        }
+        Ok(())
+    }
+
+    pub async fn metrics(&self) -> Result<JobMetrics, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*) FILTER (WHERE state = 'pending') AS pending,
+                COUNT(*) FILTER (WHERE state = 'running') AS running,
+                COUNT(*) FILTER (WHERE state = 'succeeded') AS succeeded,
+                COUNT(*) FILTER (WHERE state = 'failed') AS failed,
+                COUNT(*) FILTER (WHERE state = 'cancelled') AS cancelled,
+                (EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE state = 'pending' AND available_at <= NOW()))))::DOUBLE PRECISION
+                    AS oldest_pending_seconds,
+                (AVG(EXTRACT(EPOCH FROM (finished_at - started_at)))
+                    FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL))::DOUBLE PRECISION
+                    AS average_execution_seconds
+            FROM jobs
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(JobMetrics {
+            pending: row.try_get("pending")?,
+            running: row.try_get("running")?,
+            succeeded: row.try_get("succeeded")?,
+            failed: row.try_get("failed")?,
+            cancelled: row.try_get("cancelled")?,
+            oldest_pending_seconds: row.try_get("oldest_pending_seconds")?,
+            average_execution_seconds: row.try_get("average_execution_seconds")?,
+        })
     }
 
     pub async fn ping(&self) -> Result<(), StorageError> {
@@ -303,12 +416,15 @@ fn row_to_job(row: PgRow) -> Result<Job, StorageError> {
         max_attempts: max_attempts.max(0) as u32,
         result: row.try_get("result")?,
         last_error: row.try_get("last_error")?,
+        scheduled_at: row.try_get("scheduled_at")?,
+        cancel_requested: row.try_get("cancel_requested")?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
 
     #[test]
     fn serializes_every_job_state_for_storage() {
@@ -332,6 +448,7 @@ mod tests {
             payload: serde_json::json!({"claim_test": 1}),
             priority: i16::MAX,
             max_attempts: 1,
+            run_at: None,
         })
         .unwrap();
         let second = Job::from_new(forge_core::NewJob {
@@ -339,6 +456,7 @@ mod tests {
             payload: serde_json::json!({"claim_test": 2}),
             priority: i16::MAX,
             max_attempts: 1,
+            run_at: None,
         })
         .unwrap();
         let low_priority = Job::from_new(forge_core::NewJob {
@@ -346,6 +464,7 @@ mod tests {
             payload: serde_json::json!({"claim_test": "low"}),
             priority: i16::MIN,
             max_attempts: 1,
+            run_at: None,
         })
         .unwrap();
         repository.insert(&first).await.unwrap();
@@ -383,6 +502,7 @@ mod tests {
             payload: serde_json::json!({"retry_test": true}),
             priority: i16::MAX,
             max_attempts: 2,
+            run_at: None,
         })
         .unwrap();
         repository.insert(&retry_job).await.unwrap();
@@ -434,6 +554,7 @@ mod tests {
             payload: serde_json::json!({"recovery_test": true}),
             priority: i16::MAX,
             max_attempts: 2,
+            run_at: None,
         })
         .unwrap();
         repository.insert(&recovery_job).await.unwrap();
@@ -476,6 +597,7 @@ mod tests {
             payload: serde_json::json!({"exhausted_test": true}),
             priority: i16::MAX,
             max_attempts: 1,
+            run_at: None,
         })
         .unwrap();
         repository.insert(&exhausted_job).await.unwrap();
@@ -496,5 +618,105 @@ mod tests {
                 .state,
             JobState::Failed
         );
+
+        let scheduled_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"scheduled_test": true}),
+            priority: i16::MAX,
+            max_attempts: 1,
+            run_at: Some(Utc::now() + chrono::Duration::seconds(60)),
+        })
+        .unwrap();
+        repository.insert(&scheduled_job).await.unwrap();
+        assert_eq!(
+            repository
+                .get(scheduled_job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .scheduled_at
+                .map(|time| time.timestamp_millis()),
+            scheduled_job
+                .scheduled_at
+                .map(|time| time.timestamp_millis())
+        );
+        assert!(
+            repository
+                .claim_next(Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let cancelled_pending = repository.cancel(scheduled_job.id).await.unwrap().unwrap();
+        assert_eq!(cancelled_pending.state, JobState::Cancelled);
+
+        let running_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"running_cancel_test": true}),
+            priority: i16::MAX,
+            max_attempts: 1,
+            run_at: None,
+        })
+        .unwrap();
+        repository.insert(&running_job).await.unwrap();
+        let running_claim = repository
+            .claim_next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running_claim.job.id, running_job.id);
+        let cancellation_request = repository.cancel(running_job.id).await.unwrap().unwrap();
+        assert_eq!(cancellation_request.state, JobState::Running);
+        assert!(cancellation_request.cancel_requested);
+        assert!(
+            repository
+                .renew_lease(
+                    running_job.id,
+                    running_claim.lease_token,
+                    Duration::from_secs(30)
+                )
+                .await
+                .unwrap()
+        );
+        repository
+            .mark_cancelled(running_job.id, running_claim.lease_token)
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.get(running_job.id).await.unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+
+        let abandoned_cancel_job = Job::from_new(forge_core::NewJob {
+            job_type: "echo".to_owned(),
+            payload: serde_json::json!({"cancel_recovery_test": true}),
+            priority: i16::MAX,
+            max_attempts: 3,
+            run_at: None,
+        })
+        .unwrap();
+        repository.insert(&abandoned_cancel_job).await.unwrap();
+        let abandoned_claim = repository
+            .claim_next(Duration::from_millis(100))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(abandoned_claim.job.id, abandoned_cancel_job.id);
+        repository.cancel(abandoned_cancel_job.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        repository.recover_expired_jobs().await.unwrap();
+        let recovered_cancel = repository
+            .get(abandoned_cancel_job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered_cancel.state, JobState::Cancelled);
+        assert!(!recovered_cancel.cancel_requested);
+
+        let metrics = repository.metrics().await.unwrap();
+        assert!(metrics.cancelled >= 2);
+        assert_eq!(metrics.running, 0);
+        assert!(metrics.succeeded >= 1);
+        assert!(metrics.average_execution_seconds.is_some());
     }
 }
