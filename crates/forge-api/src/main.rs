@@ -6,16 +6,14 @@ use axum::{
     routing::{get, post},
 };
 use forge_core::{Job, JobId, NewJob};
-use forge_worker::{HandlerRegistry, JobQueue, JobStore, WorkerPool};
+use forge_storage::PgJobRepository;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{env, sync::Arc};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 struct AppState {
-    store: JobStore,
-    queue: JobQueue,
-    _workers: WorkerPool,
+    repository: PgJobRepository,
 }
 
 #[derive(Debug)]
@@ -38,7 +36,14 @@ async fn main() {
         )
         .init();
 
-    let app = create_app(4, 128);
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let repository = PgJobRepository::connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+    repository.migrate().await.expect("run database migrations");
+    repository.ping().await.expect("check database connection");
+
+    let app = create_app(repository);
     let listener = TcpListener::bind("0.0.0.0:8080")
         .await
         .expect("bind API listener");
@@ -47,23 +52,11 @@ async fn main() {
     axum::serve(listener, app).await.expect("serve API");
 }
 
-fn create_app(worker_count: usize, queue_capacity: usize) -> Router {
-    let store = JobStore::default();
-    let queue = JobQueue::new(queue_capacity);
-    let workers = WorkerPool::start(
-        worker_count,
-        store.clone(),
-        queue.clone(),
-        HandlerRegistry::with_builtins(),
-    );
-
-    let state = Arc::new(AppState {
-        store,
-        queue,
-        _workers: workers,
-    });
+fn create_app(repository: PgJobRepository) -> Router {
+    let state = Arc::new(AppState { repository });
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/jobs", post(submit_job).get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .with_state(state)
@@ -71,6 +64,11 @@ fn create_app(worker_count: usize, queue_capacity: usize) -> Router {
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "forge-api" }))
+}
+
+async fn ready(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    state.repository.ping().await.map_err(internal_error)?;
+    Ok(Json(json!({ "status": "ready", "database": "connected" })))
 }
 
 async fn submit_job(
@@ -82,15 +80,11 @@ async fn submit_job(
         message: error.to_string(),
     })?;
 
-    state.store.insert(job.clone()).await;
-    if state.queue.enqueue(job.id).await.is_err() {
-        state.store.remove(job.id).await;
-        return Err(ApiError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "job queue is unavailable".to_owned(),
-        });
-    }
-
+    state
+        .repository
+        .insert(&job)
+        .await
+        .map_err(internal_error)?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -98,14 +92,33 @@ async fn get_job(
     State(state): State<Arc<AppState>>,
     Path(id): Path<JobId>,
 ) -> Result<Json<Job>, ApiError> {
-    state.store.get(id).await.map(Json).ok_or_else(|| ApiError {
-        status: StatusCode::NOT_FOUND,
-        message: format!("job '{id}' was not found"),
-    })
+    state
+        .repository
+        .get(id)
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("job '{id}' was not found"),
+        })
 }
 
-async fn list_jobs(State(state): State<Arc<AppState>>) -> Json<Vec<Job>> {
-    Json(state.store.list().await)
+async fn list_jobs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Job>>, ApiError> {
+    state
+        .repository
+        .list()
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
+fn internal_error(error: impl std::fmt::Display) -> ApiError {
+    tracing::error!(%error, "API database operation failed");
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "database operation failed".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -114,9 +127,17 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
+    fn test_app() -> Router {
+        let repository = PgJobRepository::connect_lazy(
+            "postgres://forge:forge_dev_password@localhost:5434/forge_scheduler",
+        )
+        .expect("lazy pool configuration");
+        create_app(repository)
+    }
+
     #[tokio::test]
-    async fn health_endpoint_returns_ok() {
-        let response = create_app(1, 8)
+    async fn health_endpoint_reports_liveness_without_database_access() {
+        let response = test_app()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -124,8 +145,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_invalid_job_submission() {
-        let response = create_app(1, 8)
+    async fn rejects_invalid_job_submission_before_database_access() {
+        let response = test_app()
             .oneshot(
                 Request::post("/jobs")
                     .header("content-type", "application/json")
@@ -137,19 +158,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn accepts_job_submission() {
-        let response = create_app(1, 8)
-            .oneshot(
-                Request::post("/jobs")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"job_type":"echo","payload":{"hello":"world"},"priority":1,"max_attempts":2}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
 }

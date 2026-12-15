@@ -46,6 +46,9 @@ impl Job {
         if input.max_attempts == 0 {
             return Err(JobError::ZeroMaxAttempts);
         }
+        if input.max_attempts > i32::MAX as u32 {
+            return Err(JobError::MaxAttemptsTooLarge);
+        }
 
         Ok(Self {
             id: Uuid::new_v4(),
@@ -67,6 +70,8 @@ pub enum JobError {
     EmptyJobType,
     #[error("max_attempts must be greater than zero")]
     ZeroMaxAttempts,
+    #[error("max_attempts must not exceed the PostgreSQL INTEGER limit")]
+    MaxAttemptsTooLarge,
 }
 
 #[cfg(test)]
@@ -103,5 +108,12 @@ mod tests {
         let mut input = sample();
         input.max_attempts = 0;
         assert_eq!(Job::from_new(input), Err(JobError::ZeroMaxAttempts));
+    }
+
+    #[test]
+    fn rejects_max_attempts_above_postgres_integer_limit() {
+        let mut input = sample();
+        input.max_attempts = i32::MAX as u32 + 1;
+        assert_eq!(Job::from_new(input), Err(JobError::MaxAttemptsTooLarge));
     }
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/forge-core", "crates/forge-api", "crates/forge-worker"]
+members = ["crates/forge-core", "crates/forge-storage", "crates/forge-api", "crates/forge-worker"]
 
 [workspace.package]
 edition = "2024"
@@ -17,3 +17,4 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "uuid", "json", "migrate", "macros"] }
