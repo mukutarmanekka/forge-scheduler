@@ -1,45 +1,78 @@
 # Forge Scheduler
 
-A Rust-based distributed job scheduler built to explore reliable asynchronous execution, worker coordination, persistence, and operational observability.
+A Rust-based distributed job scheduler demonstrating asynchronous job execution, PostgreSQL-backed coordination, and concurrent workers.
 
 ## Current capabilities
 
 - Submit jobs through an Axum REST API.
-- Inspect one job or list all in-memory jobs.
-- Dispatch jobs through a bounded Tokio channel.
-- Execute jobs concurrently with a configurable worker pool.
-- Track pending, running, succeeded, and failed states.
-- Register typed async job handlers; built-in handlers are `echo` and `delay`.
+- Persist job payloads, status, attempts, results, and failures in PostgreSQL.
+- Claim jobs atomically using PostgreSQL row locks and `FOR UPDATE SKIP LOCKED`.
+- Run multiple worker processes against the same database.
+- Execute registered async handlers concurrently.
+- Schedule higher-priority pending jobs before lower-priority jobs.
+- Built-in `echo` and `delay` handlers; custom handlers can be registered in the worker service.
 
 ## Architecture
 
 - **forge-core:** job domain model and validation.
-- **forge-worker:** in-memory job store, bounded queue, handler registry, and concurrent worker pool.
-- **forge-api:** HTTP API and worker-pool bootstrap.
+- **forge-storage:** PostgreSQL repository and schema migrations.
+- **forge-api:** HTTP submission and inspection API.
+- **forge-worker:** database polling, atomic claiming, and async job execution.
 
-The current queue and store are intentionally in-memory. The next reliability milestone will replace them with PostgreSQL-backed persistence and atomic claiming/leases.
+PostgreSQL is the shared source of truth. The API and workers are separate processes and can be scaled independently.
 
-## Run locally
+## Run with Docker Compose
 
 ```powershell
-cargo run -p forge-api
+Copy-Item .env.example .env
+docker compose up --build -d
+docker compose ps
+docker compose logs -f api worker
 ```
 
-The API listens on `http://localhost:8080`.
+The API listens on `http://localhost:8080`; PostgreSQL is exposed on port `5434` for local inspection. `GET /health` checks API liveness, while `GET /ready` checks database readiness.
 
 ### Submit a job
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/jobs -ContentType 'application/json' -Body '{"job_type":"echo","payload":{"message":"hello"},"priority":5,"max_attempts":3}'
+$body = @{
+  job_type = "echo"
+  payload = @{ message = "hello from Forge" }
+  priority = 5
+  max_attempts = 3
+} | ConvertTo-Json -Depth 5
+
+$job = Invoke-RestMethod -Method Post -Uri http://localhost:8080/jobs -ContentType "application/json" -Body $body
+$job
 ```
 
-Use the returned job ID with `GET /jobs/{id}`, or list jobs with `GET /jobs`.
+Check status:
 
-### Built-in delay job
-
-```json
-{"job_type":"delay","payload":{"delay_ms":500},"priority":1,"max_attempts":1}
+```powershell
+Invoke-RestMethod -Uri "http://localhost:8080/jobs/$($job.id)"
 ```
+
+List recent jobs:
+
+```powershell
+Invoke-RestMethod -Uri http://localhost:8080/jobs
+```
+
+### Scale workers
+
+```powershell
+docker compose up -d --scale worker=3
+```
+
+Each worker claims rows independently. PostgreSQL row locks prevent two workers from claiming the same pending job at the same time.
+
+### Stop services
+
+```powershell
+docker compose down
+```
+
+Use `docker compose down -v` only when you intentionally want to delete the local PostgreSQL data volume.
 
 ## Quality checks
 
@@ -49,8 +82,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-On Windows, the MSVC Rust target requires Visual Studio Build Tools with the Desktop development with C++ workload. Alternatively, run checks using Docker with a Rust Linux image.
+On Windows, the MSVC Rust target requires Visual Studio Build Tools with the Desktop development with C++ workload. Docker Compose is the recommended end-to-end environment.
 
-## Engineering workflow
+## Current reliability boundary
 
-All changes are developed on short-lived branches and submitted as pull requests. Direct commits and pushes to the default branch are not part of the workflow.
+Job data survives API and worker restarts. A worker crash after claiming a job can leave it in `running`; lease expiry, recovery, bounded retries, and graceful shutdown are the next reliability milestone.

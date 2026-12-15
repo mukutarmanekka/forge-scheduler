@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [chore/bootstrap]
   push:
-    branches: [main]
+    branches: [chore/bootstrap]
 
 permissions:
   contents: read
@@ -13,6 +13,22 @@ jobs:
   rust:
     name: Rust checks
     runs-on: ubuntu-latest
+    env:
+      TEST_DATABASE_URL: postgres://forge:forge_ci_password@localhost:5432/forge_scheduler
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: forge_scheduler
+          POSTGRES_USER: forge
+          POSTGRES_PASSWORD: forge_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U forge -d forge_scheduler"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

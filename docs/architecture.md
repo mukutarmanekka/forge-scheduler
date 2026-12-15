@@ -1,45 +1,52 @@
 # Architecture
 
-## Current in-memory execution path
+## PostgreSQL-backed execution path
 
 ```text
 Client
   |
   v
 Axum API (forge-api)
-  |  POST /jobs
+  | POST /jobs
   v
 Job validation (forge-core)
   |
-  +----> In-memory JobStore (Tokio RwLock)
+  v
+PostgreSQL (forge-storage)
+  | pending jobs
+  v
+Atomic claim: SELECT ... FOR UPDATE SKIP LOCKED
+  |
+  +----> Worker process A ----> Handler Registry
+  +----> Worker process B ----> Handler Registry
+  +----> Worker process N ----> Handler Registry
   |
   v
-Bounded Tokio mpsc queue
-  |
-  +----> Worker 1 ----> Handler Registry
-  +----> Worker 2 ----> Handler Registry
-  +----> Worker N ----> Handler Registry
+PostgreSQL status/result update
   |
   v
-JobStore status/result update
+GET /jobs/{id}
 ```
 
 ## Crate responsibilities
 
 - `forge-core` owns job types, lifecycle states, and input validation.
-- `forge-worker` owns the in-memory store, bounded queue, handler registry, and worker pool.
-- `forge-api` exposes job submission and inspection endpoints and starts the worker pool.
+- `forge-storage` owns PostgreSQL connectivity, migrations, and job persistence.
+- `forge-api` exposes job submission and inspection endpoints.
+- `forge-worker` claims jobs and executes registered async handlers.
 
-## Concurrency model
+## Atomic claiming
 
-The queue is a bounded Tokio MPSC channel. Worker tasks share the receiver behind a short-lived async mutex: each worker holds the lock only while waiting to receive the next job, then releases it before executing the handler. This lets multiple handlers run concurrently without holding the queue lock during work.
+Each worker starts a database transaction and selects one pending row with `FOR UPDATE SKIP LOCKED`. It then changes the row to `running`, increments the attempt counter, and commits. The row lock prevents concurrent claimers from selecting the same row; `SKIP LOCKED` lets other workers continue to different jobs instead of waiting.
 
-## Current limitations
+The queue is now represented by durable database rows rather than process-local memory. Multiple API and worker processes can share the same PostgreSQL database.
 
-The in-memory store and queue are lost on process restart. A single API process owns the worker pool. Job priorities and retry limits are captured in the domain model but are not yet enforced by the in-memory dispatcher.
+## Scheduling
 
-## Reliability model (next milestone)
+Pending jobs are ordered by descending priority and then creation time. A partial index supports the pending-job claim query. Priority is evaluated at claim time; it does not preempt jobs that are already running.
 
-PostgreSQL will become the source of truth. Workers will claim jobs atomically using time-bounded leases and renew those leases while executing. Expired leases can be reclaimed after worker failure. This provides at-least-once execution, not exactly-once external side effects; handlers must be idempotent.
+## Current reliability boundary
 
-Retries will be bounded and delayed with exponential backoff. Exhausted jobs will transition to a terminal failure state and become inspectable.
+Job submissions and execution state survive process restarts. A worker that crashes after claiming a job can leave it in `running`. This milestone deliberately does not reclaim such jobs yet.
+
+The next milestone adds leases and heartbeats, recovery of expired claims, bounded retry scheduling with backoff, and graceful shutdown. Execution is at-least-once once recovery is enabled, so handlers must be idempotent when they cause external side effects.

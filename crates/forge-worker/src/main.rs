@@ -1,3 +1,6 @@
+use forge_storage::PgJobRepository;
+use forge_worker::{HandlerRegistry, run_workers};
+use std::env;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -8,6 +11,18 @@ async fn main() {
         )
         .init();
 
-    tracing::info!("Forge Scheduler worker crate provides the in-process worker pool");
-    tracing::info!("Workers are started by forge-api for the in-memory queue milestone");
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let repository = PgJobRepository::connect(&database_url)
+        .await
+        .expect("connect to PostgreSQL");
+    repository.migrate().await.expect("run database migrations");
+    repository.ping().await.expect("check database connection");
+
+    let worker_count = env::var("WORKER_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4);
+
+    tracing::info!(worker_count, "Forge Scheduler worker service starting");
+    run_workers(repository, worker_count, HandlerRegistry::with_builtins()).await;
 }
