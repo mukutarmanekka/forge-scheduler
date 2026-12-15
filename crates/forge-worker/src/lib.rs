@@ -9,7 +9,8 @@ use tokio::{
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep},
 };
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, info_span, warn};
+use uuid::Uuid;
 
 const LEASE_DURATION: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -87,9 +88,18 @@ pub async fn run_workers(
         let repository = repository.clone();
         let handlers = handlers.clone();
         let shutdown = shutdown.clone();
-        workers.spawn(async move {
-            worker_loop(worker_id, repository, handlers, shutdown).await;
-        });
+        let worker_instance_id = Uuid::new_v4();
+        let span = info_span!("worker_loop", worker_id, worker_instance_id = %worker_instance_id);
+        workers.spawn(
+            worker_loop(
+                worker_id,
+                worker_instance_id,
+                repository,
+                handlers,
+                shutdown,
+            )
+            .instrument(span),
+        );
     }
 
     while let Some(result) = workers.join_next().await {
@@ -101,13 +111,24 @@ pub async fn run_workers(
 
 async fn worker_loop(
     worker_id: usize,
+    worker_instance_id: Uuid,
     repository: PgJobRepository,
     handlers: HandlerRegistry,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    info!(worker_id, "database polling worker started");
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_owned());
+    if let Err(error) = repository
+        .register_worker(worker_instance_id, &hostname)
+        .await
+    {
+        error!(worker_id, %error, "failed to register worker instance");
+        return;
+    }
+    info!(worker_id, worker_instance_id = %worker_instance_id, hostname, "database polling worker started");
     let mut recovery = interval(RECOVERY_INTERVAL);
     recovery.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut worker_heartbeat = interval(Duration::from_secs(5));
+    worker_heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         if *shutdown.borrow() {
@@ -127,12 +148,23 @@ async fn worker_loop(
                     error!(worker_id, %error, "failed to recover expired job leases");
                 }
             }
+            _ = worker_heartbeat.tick() => {
+                if let Err(error) = repository.heartbeat_worker(worker_instance_id, None).await {
+                    warn!(worker_id, %error, "failed to update worker heartbeat");
+                }
+            }
             _ = sleep(Duration::from_millis(250)) => {
                 match repository.claim_next(LEASE_DURATION).await {
                     Ok(Some(leased)) => {
                         let job = &leased.job;
                         info!(worker_id, job_id = %job.id, job_type = %job.job_type, attempt = job.attempts, "claimed job");
-                        execute_leased_job(worker_id, leased, &repository, &handlers).await;
+                        if let Err(error) = repository.heartbeat_worker(worker_instance_id, Some(job.id)).await {
+                            warn!(worker_id, job_id = %job.id, %error, "failed to publish active job");
+                        }
+                        let span = info_span!("job_execution", job_id = %job.id, job_type = %job.job_type, attempt = job.attempts);
+                        execute_leased_job(worker_id, worker_instance_id, leased, &repository, &handlers)
+                            .instrument(span)
+                            .await;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -143,10 +175,14 @@ async fn worker_loop(
             }
         }
     }
+    if let Err(error) = repository.unregister_worker(worker_instance_id).await {
+        warn!(worker_id, %error, "failed to unregister worker instance");
+    }
 }
 
 async fn execute_leased_job(
     worker_id: usize,
+    worker_instance_id: Uuid,
     leased: LeasedJob,
     repository: &PgJobRepository,
     handlers: &HandlerRegistry,
@@ -176,7 +212,11 @@ async fn execute_leased_job(
                         }
                         break None;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if let Err(error) = repository.heartbeat_worker(worker_instance_id, Some(job_id)).await {
+                            warn!(worker_id, job_id = %job_id, %error, "failed to update active worker heartbeat");
+                        }
+                    }
                     Err(error) => {
                         warn!(worker_id, job_id = %job_id, %error, "lease lost; abandoning handler result");
                         break None;
@@ -185,6 +225,10 @@ async fn execute_leased_job(
             }
         }
     };
+
+    if let Err(error) = repository.heartbeat_worker(worker_instance_id, None).await {
+        warn!(worker_id, job_id = %job_id, %error, "failed to clear active worker job");
+    }
 
     let Some(outcome) = outcome else {
         return;

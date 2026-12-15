@@ -1,5 +1,6 @@
 //! PostgreSQL persistence for Forge Scheduler.
 
+use chrono::{DateTime, Utc};
 use forge_core::{Job, JobId, JobState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +36,17 @@ pub struct JobMetrics {
     pub cancelled: i64,
     pub oldest_pending_seconds: Option<f64>,
     pub average_execution_seconds: Option<f64>,
+}
+
+/// Last known state of a worker process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub id: Uuid,
+    pub hostname: String,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub active_job_id: Option<JobId>,
+    pub is_alive: bool,
 }
 
 #[derive(Debug, Error)]
@@ -344,6 +356,66 @@ impl PgJobRepository {
             return Err(StorageError::LeaseLost(id));
         }
         Ok(())
+    }
+
+    pub async fn register_worker(&self, id: Uuid, hostname: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO worker_instances (id, hostname) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET hostname = EXCLUDED.hostname, last_seen_at = NOW()",
+        )
+        .bind(id)
+        .bind(hostname)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn heartbeat_worker(
+        &self,
+        id: Uuid,
+        active_job_id: Option<JobId>,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE worker_instances SET last_seen_at = NOW(), active_job_id = $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(active_job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unregister_worker(&self, id: Uuid) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM worker_instances WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_workers(&self) -> Result<Vec<WorkerInfo>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, hostname, started_at, last_seen_at, active_job_id,
+                   last_seen_at >= NOW() - INTERVAL '15 seconds' AS is_alive
+            FROM worker_instances
+            ORDER BY started_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|row| {
+                Ok(WorkerInfo {
+                    id: row.try_get("id")?,
+                    hostname: row.try_get("hostname")?,
+                    started_at: row.try_get("started_at")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                    active_job_id: row.try_get("active_job_id")?,
+                    is_alive: row.try_get("is_alive")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn metrics(&self) -> Result<JobMetrics, StorageError> {
@@ -712,6 +784,46 @@ mod tests {
             .unwrap();
         assert_eq!(recovered_cancel.state, JobState::Cancelled);
         assert!(!recovered_cancel.cancel_requested);
+
+        let worker_id = Uuid::new_v4();
+        repository
+            .register_worker(worker_id, "integration-test-worker")
+            .await
+            .unwrap();
+        repository
+            .heartbeat_worker(worker_id, Some(first.id))
+            .await
+            .unwrap();
+        let workers = repository.list_workers().await.unwrap();
+        let registered_worker = workers
+            .iter()
+            .find(|worker| worker.id == worker_id)
+            .unwrap();
+        assert!(registered_worker.is_alive);
+        assert_eq!(registered_worker.hostname, "integration-test-worker");
+        assert_eq!(registered_worker.active_job_id, Some(first.id));
+        sqlx::query("UPDATE worker_instances SET last_seen_at = NOW() - INTERVAL '20 seconds' WHERE id = $1")
+            .bind(worker_id)
+            .execute(&repository.pool)
+            .await
+            .unwrap();
+        let stale_worker = repository
+            .list_workers()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|worker| worker.id == worker_id)
+            .unwrap();
+        assert!(!stale_worker.is_alive);
+        repository.unregister_worker(worker_id).await.unwrap();
+        assert!(
+            !repository
+                .list_workers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|worker| worker.id == worker_id)
+        );
 
         let metrics = repository.metrics().await.unwrap();
         assert!(metrics.cancelled >= 2);
