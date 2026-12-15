@@ -90,17 +90,22 @@ pub trait JobHandler: Send + Sync + 'static {
 
 #[derive(Clone, Default)]
 pub struct HandlerRegistry {
-    handlers: Arc<HashMap<String, Arc<dyn JobHandler>>>,
+    handlers: HashMap<String, Arc<dyn JobHandler>>,
 }
 
 impl HandlerRegistry {
     pub fn with_builtins() -> Self {
-        let mut handlers: HashMap<String, Arc<dyn JobHandler>> = HashMap::new();
-        handlers.insert("echo".to_owned(), Arc::new(EchoHandler));
-        handlers.insert("delay".to_owned(), Arc::new(DelayHandler));
-        Self {
-            handlers: Arc::new(handlers),
-        }
+        let mut registry = Self::default();
+        registry.register("echo", EchoHandler);
+        registry.register("delay", DelayHandler);
+        registry
+    }
+
+    pub fn register<H>(&mut self, job_type: impl Into<String>, handler: H)
+    where
+        H: JobHandler,
+    {
+        self.handlers.insert(job_type.into(), Arc::new(handler));
     }
 
     pub async fn execute(&self, job_type: &str, payload: Value) -> Result<Value, String> {
