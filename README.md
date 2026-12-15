@@ -16,7 +16,10 @@ A Rust-based distributed job scheduler demonstrating asynchronous job execution,
 - Shut down workers gracefully: stop claiming new jobs and finish in-flight handlers.
 - Schedule jobs for a future UTC time using the optional `run_at` field.
 - Cancel pending jobs immediately or request cooperative cancellation of running jobs.
-- Inspect queue depth, job-state counts, oldest pending age, and average execution duration through `GET /metrics`.
+- Export Prometheus-compatible queue and worker metrics through `GET /metrics`; retain JSON statistics at `GET /metrics/json` and `GET /stats`.
+- Inspect registered workers, last-seen timestamps, and active jobs through `GET /workers`.
+- Emit structured JSON logs with request IDs and worker/job execution spans.
+- Apply a per-client fixed-window API limit (120 requests per 60 seconds), a 1 MiB request-body cap, and a 256 KiB job-payload cap.
 - Built-in `echo` and `delay` handlers; custom handlers can be registered in the worker service.
 
 ## Architecture
@@ -37,7 +40,7 @@ docker compose ps
 docker compose logs -f api worker
 ```
 
-The API listens on `http://localhost:8080`; PostgreSQL is exposed on port `5434` for local inspection. `GET /health` checks API liveness, while `GET /ready` checks database readiness.
+The API listens on `http://localhost:8080`; PostgreSQL is exposed on port `5434` for local inspection. `GET /health` checks API liveness, while `GET /ready` checks database readiness. Each response includes an `x-request-id` header; a valid UUID supplied in that header is preserved and included in the API's structured logs.
 
 ### Submit a job
 
@@ -89,13 +92,20 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8080/jobs/$($job.id)/cance
 
 Pending jobs are cancelled immediately. Running jobs receive a durable cancellation request; the worker observes it during its heartbeat and drops the handler future. If the worker crashes before acknowledging the request, lease recovery still finalizes the job as cancelled rather than retrying it. Cancellation is cooperative and cannot undo external side effects that already occurred.
 
-### Inspect scheduler metrics
+### Inspect scheduler metrics and workers
+
+Prometheus can scrape `http://localhost:8080/metrics`. It exports job-state gauges, oldest eligible pending-job age, average execution duration, and live/stale worker counts.
+
+For a human-readable JSON snapshot:
 
 ```powershell
-Invoke-RestMethod -Uri http://localhost:8080/metrics
+Invoke-RestMethod -Uri http://localhost:8080/metrics/json
+Invoke-RestMethod -Uri http://localhost:8080/workers
 ```
 
-The metrics endpoint reports pending, running, succeeded, failed, and cancelled counts, the age of the oldest eligible pending job, and average execution duration.
+Workers heartbeat every five seconds while idle and every two seconds while executing a job. A worker is considered live when its last heartbeat is no older than 15 seconds. Stale records remain visible after a crash so operators can distinguish unavailable workers from cleanly stopped workers.
+
+The API applies a per-process limit of 120 requests per client IP per 60-second window. Request bodies are capped at 1 MiB and serialized job payloads at 256 KiB. If multiple API replicas are deployed, each replica enforces its own in-memory rate limit.
 
 ### Scale workers
 
@@ -125,6 +135,6 @@ On Windows, the MSVC Rust target requires Visual Studio Build Tools with the Des
 
 ## Reliability semantics
 
-Workers claim jobs with a 30-second lease and renew it every 10 seconds. Each claim receives a unique lease token; completion, failure, and heartbeat updates must present the current token, preventing a worker with stale ownership from overwriting a recovered job. Expired leases are periodically recovered. Failed attempts are rescheduled with exponential backoff (1, 2, 4 seconds, increasing to a 300-second cap) until `max_attempts` is reached.
+Workers claim jobs with a 30-second lease and renew it every 2 seconds. Each claim receives a unique lease token; completion, failure, and heartbeat updates must present the current token, preventing a worker with stale ownership from overwriting a recovered job. Expired leases are periodically recovered. Failed attempts are rescheduled with exponential backoff (1, 2, 4 seconds, increasing to a 300-second cap) until `max_attempts` is reached.
 
 Worker shutdown stops new claims and allows current handlers to finish. If a process is forcibly terminated, its lease eventually expires and the job can be retried. This provides at-least-once execution after recovery, not exactly-once side effects: handlers that call external services should use idempotency keys or otherwise be safe to repeat.

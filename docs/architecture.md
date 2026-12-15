@@ -7,7 +7,7 @@ Client
   |
   v
 Axum API (forge-api)
-  | POST /jobs, POST /jobs/{id}/cancel, GET /metrics
+  | POST /jobs, POST /jobs/{id}/cancel, GET /metrics, GET /workers
   v
 Job validation (forge-core)
   |
@@ -34,7 +34,8 @@ Atomic claim + lease token
 ## Crate responsibilities
 
 - `forge-core` owns job types, lifecycle states, scheduling input, and validation.
-- `forge-storage` owns PostgreSQL connectivity, migrations, atomic claims, leases, recovery, cancellation, metrics, and persistence.
+- `forge-storage` owns PostgreSQL connectivity, migrations, atomic claims, leases, recovery, cancellation, worker registration/heartbeats, metrics, and persistence.
+- `forge-api` adds request correlation IDs, JSON logs, body/payload limits, and a per-client fixed-window rate limit.
 - `forge-api` exposes job submission, cancellation, inspection, and operational metrics.
 - `forge-worker` claims jobs, renews leases, observes cancellation requests, executes registered async handlers, and handles graceful shutdown.
 
@@ -60,7 +61,13 @@ Handler failures are retried with exponential backoff: 1, 2, 4 seconds, and so o
 
 ## Observability
 
-`GET /metrics` returns point-in-time queue statistics: counts by job state, oldest eligible pending-job age, and average execution duration for completed attempts. These metrics are calculated from PostgreSQL, the shared source of truth, rather than process-local counters.
+`GET /metrics` exposes Prometheus text metrics for job-state counts, oldest eligible pending-job age, average execution duration, and live/stale worker counts. `GET /metrics/json` and `GET /stats` retain the JSON queue-statistics view. All job metrics are calculated from PostgreSQL, the shared source of truth.
+
+Workers register a UUID and hostname at startup, update `last_seen_at` every five seconds while idle and every two seconds while executing, and remove their record on graceful shutdown. `GET /workers` exposes their last-seen time, liveness (15-second threshold), and active job ID. Crashed workers remain visible as stale after their heartbeat exceeds the 15-second threshold, allowing operators to distinguish unavailable workers from cleanly stopped workers.
+
+Every API response carries an `x-request-id`. A valid UUID supplied by a caller is preserved; otherwise the API generates one. The ID is attached to a tracing span and appears in structured JSON logs. Worker and job execution logs use nested tracing spans with worker/job identifiers.
+
+The API enforces a 120-request-per-client-IP fixed window per 60 seconds, a 1 MiB request body limit, and a 256 KiB serialized payload limit. The rate limiter is process-local, so deployments with multiple API replicas have independent budgets per replica.
 
 ## Delivery guarantees
 
