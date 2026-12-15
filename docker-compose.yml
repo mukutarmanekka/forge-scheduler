@@ -47,7 +47,7 @@ services:
     stop_grace_period: 35s
     environment:
       DATABASE_URL: postgres://forge:${FORGE_DB_PASSWORD:-forge_dev_password}@postgres:5432/forge_scheduler
-      WORKER_COUNT: 4
+      WORKER_COUNT: ${WORKER_COUNT:-4}
       RUST_LOG: info
     depends_on:
       postgres:

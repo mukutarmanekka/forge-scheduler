@@ -250,7 +250,10 @@ forge-scheduler/
 |   `-- grafana/
 |       |-- dashboards/
 |       `-- provisioning/
-|-- scripts/load_test.py
+|-- scripts/
+|   |-- load_test.py
+|   `-- benchmark_workers.py
+|-- benchmark-results/
 |-- Dockerfile
 |-- docker-compose.yml
 |-- docker-compose.monitoring.yml
@@ -520,6 +523,31 @@ The script submits echo jobs concurrently, polls until they reach a terminal sta
 
 The default workload is deliberately small to stay within the demonstration API's rate limit. Results depend on host resources and are a local smoke-test snapshot, not a production capacity benchmark.
 
+### Worker-concurrency benchmark
+
+To compare actual execution capacity rather than client submission concurrency, run the worker benchmark while the development Compose stack is available:
+
+```bash
+python scripts/benchmark_workers.py --jobs 20 --delay-ms 500 --levels 1,2,4,8
+```
+
+The benchmark scales independent Compose worker replicas, sets one async worker loop per replica, submits the same fixed-duration `delay` workload at every level, and measures elapsed processing time and completed jobs per second. It writes the full machine-readable report (including host metadata and workload parameters) to `benchmark-results/worker-concurrency.json` by default. Change `--output` to retain separate runs.
+
+#### Measured local run (16 December 2026)
+
+20 delay jobs per configuration, 500 ms requested handler delay, one worker loop per Compose replica. All 80 jobs completed successfully.
+
+| Worker concurrency | Processing time | Throughput | Completed |
+|---:|---:|---:|---:|
+| 1 | 16.39 s | 1.22 jobs/s | 20/20 |
+| 2 | 8.23 s | 2.43 jobs/s | 20/20 |
+| 4 | 4.13 s | 4.85 jobs/s | 20/20 |
+| 8 | 2.07 s | 9.67 jobs/s | 20/20 |
+
+The 8-worker run delivered approximately 7.9x the throughput of the 1-worker run for this workload. The full raw report, including run IDs and host metadata, is committed at [benchmark-results/worker-concurrency-2026-12-16.json](benchmark-results/worker-concurrency-2026-12-16.json).
+
+These are local comparative measurements, not a production capacity claim. Compare runs on the same host with the same workload; database, container, CPU, and host contention affect the result.
+
 ## Production-oriented deployment
 
 A separate `docker-compose.prod.yml` provides a more restrictive deployment baseline:
@@ -597,7 +625,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-The GitHub Actions workflow also validates the project through the repository's CI checks, including the Rust workspace and supporting configuration/script checks.
+The PostgreSQL-backed integration test runs when `TEST_DATABASE_URL` is set. It verifies expired-lease recovery, retry exhaustion, stale fencing-token rejection, cancellation recovery, and contention between eight worker loops claiming 64 jobs. It asserts every job is claimed exactly once and reaches the succeeded state.
+
+GitHub Actions provisions PostgreSQL and runs formatting, Clippy, the full workspace test suite, Python utility compilation, and Docker Compose configuration validation on pushes and pull requests targeting `chore/bootstrap`.
 
 For Windows users, Docker is the recommended end-to-end environment if the native MSVC linker toolchain is not installed.
 

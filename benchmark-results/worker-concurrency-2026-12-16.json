@@ -1,0 +1,68 @@
+{
+  "benchmark": "Forge Scheduler worker concurrency",
+  "captured_at_utc": "2026-12-15T22:26:19.702899+00:00",
+  "host": "Windows-11-10.0.26300-SP0",
+  "processor": "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+  "jobs_per_level": 20,
+  "delay_ms_per_job": 500,
+  "worker_count_per_replica": 1,
+  "methodology": "Same delay workload at each worker replica count; processing time starts after submission and ends when all submitted jobs reach terminal state. One worker loop per Compose replica.",
+  "results": [
+    {
+      "worker_replicas": 1,
+      "workers_per_replica": 1,
+      "effective_worker_concurrency": 1,
+      "jobs_submitted": 20,
+      "delay_ms_per_job": 500,
+      "processing_seconds": 16.3853,
+      "throughput_jobs_per_second": 1.221,
+      "succeeded": 20,
+      "failed": 0,
+      "cancelled": 0,
+      "incomplete": 0,
+      "run_id": "f849fbef-ace1-4c72-9971-aff00706c9ae"
+    },
+    {
+      "worker_replicas": 2,
+      "workers_per_replica": 1,
+      "effective_worker_concurrency": 2,
+      "jobs_submitted": 20,
+      "delay_ms_per_job": 500,
+      "processing_seconds": 8.2261,
+      "throughput_jobs_per_second": 2.431,
+      "succeeded": 20,
+      "failed": 0,
+      "cancelled": 0,
+      "incomplete": 0,
+      "run_id": "4c4f79e4-3df7-4f82-a7ed-fbee7f219086"
+    },
+    {
+      "worker_replicas": 4,
+      "workers_per_replica": 1,
+      "effective_worker_concurrency": 4,
+      "jobs_submitted": 20,
+      "delay_ms_per_job": 500,
+      "processing_seconds": 4.1281,
+      "throughput_jobs_per_second": 4.845,
+      "succeeded": 20,
+      "failed": 0,
+      "cancelled": 0,
+      "incomplete": 0,
+      "run_id": "c02374a3-8a84-4798-bb5c-e3703d9241ba"
+    },
+    {
+      "worker_replicas": 8,
+      "workers_per_replica": 1,
+      "effective_worker_concurrency": 8,
+      "jobs_submitted": 20,
+      "delay_ms_per_job": 500,
+      "processing_seconds": 2.0683,
+      "throughput_jobs_per_second": 9.67,
+      "succeeded": 20,
+      "failed": 0,
+      "cancelled": 0,
+      "incomplete": 0,
+      "run_id": "3d9698b0-ab40-461e-915b-461642f95317"
+    }
+  ]
+}

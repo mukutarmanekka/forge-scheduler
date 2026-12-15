@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [chore/bootstrap]
   push:
-    branches: [chore/bootstrap]
+    branches: ['**']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,8 +42,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace
-      - name: Validate load-test utility
-        run: python -m py_compile scripts/load_test.py
+      - name: Validate load-test and benchmark utilities
+        run: python -m py_compile scripts/load_test.py scripts/benchmark_workers.py
       - name: Validate Docker Compose configurations
         env:
           FORGE_DB_PASSWORD: forge_ci_password

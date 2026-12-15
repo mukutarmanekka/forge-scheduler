@@ -508,7 +508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_claims_never_return_the_same_job() {
+    async fn postgres_reliability_and_multi_worker_contention_integration() {
         let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
             return;
         };
@@ -638,12 +638,16 @@ mod tests {
         assert_eq!(stale_claim.job.id, recovery_job.id);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(repository.recover_expired_jobs().await.unwrap(), 1);
+        let recovered_job = repository.get(recovery_job.id).await.unwrap().unwrap();
+        assert_eq!(recovered_job.state, JobState::Pending);
+        assert_eq!(recovered_job.attempts, 1);
         let fresh_claim = repository
             .claim_next(Duration::from_secs(30))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(fresh_claim.job.id, recovery_job.id);
+        assert_eq!(fresh_claim.job.attempts, 2);
         assert_ne!(stale_claim.lease_token, fresh_claim.lease_token);
         assert!(matches!(
             repository
@@ -824,6 +828,77 @@ mod tests {
                 .iter()
                 .any(|worker| worker.id == worker_id)
         );
+
+        // Simulate independent worker loops competing for a shared queue.
+        let contention_jobs = (0..64)
+            .map(|index| {
+                Job::from_new(forge_core::NewJob {
+                    job_type: "echo".to_owned(),
+                    payload: serde_json::json!({"multi_worker_contention": index}),
+                    priority: 100,
+                    max_attempts: 1,
+                    run_at: None,
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for job in &contention_jobs {
+            repository.insert(job).await.unwrap();
+        }
+
+        let mut workers = Vec::new();
+        let total_claimed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..8 {
+            let repository = repository.clone();
+            let total_claimed = total_claimed.clone();
+            workers.push(tokio::spawn(async move {
+                let mut claimed_ids = Vec::new();
+                loop {
+                    match repository
+                        .claim_next(Duration::from_secs(30))
+                        .await
+                        .unwrap()
+                    {
+                        Some(leased) => {
+                            let id = leased.job.id;
+                            total_claimed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            repository
+                                .mark_succeeded(
+                                    id,
+                                    leased.lease_token,
+                                    serde_json::json!({"worker_claimed": true}),
+                                )
+                                .await
+                                .unwrap();
+                            claimed_ids.push(id);
+                        }
+                        None if total_claimed.load(std::sync::atomic::Ordering::SeqCst) >= 64 => {
+                            break;
+                        }
+                        None => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+                claimed_ids
+            }));
+        }
+
+        let mut all_claimed_ids = Vec::new();
+        for worker in workers {
+            all_claimed_ids.extend(worker.await.unwrap());
+        }
+        let unique_claimed_ids = all_claimed_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(all_claimed_ids.len(), contention_jobs.len());
+        assert_eq!(unique_claimed_ids.len(), contention_jobs.len());
+        for job in &contention_jobs {
+            assert!(unique_claimed_ids.contains(&job.id));
+            assert_eq!(
+                repository.get(job.id).await.unwrap().unwrap().state,
+                JobState::Succeeded
+            );
+        }
 
         let metrics = repository.metrics().await.unwrap();
         assert!(metrics.cancelled >= 2);
